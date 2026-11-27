@@ -28,6 +28,12 @@ Config load_config(const std::string& path) {
   read_array(y, "distort_coeffs", c.distort_coeffs);
   read_array(y, "R_camera2gimbal", c.camera_to_gimbal);
   read_array(y, "t_camera2gimbal", c.camera_to_gimbal_translation);
+  read_array(y, "t_gimbal2muzzle", c.gimbal_to_muzzle_translation);
+  if (y["sim_world_yaw_offset_deg"]) {
+    c.sim_world_yaw_offset_deg = y["sim_world_yaw_offset_deg"].as<double>();
+  }
+  if (!std::isfinite(c.sim_world_yaw_offset_deg))
+    throw std::runtime_error("配置项 sim_world_yaw_offset_deg 不是有限数值");
   if (c.camera_matrix[0] <= 0 || c.camera_matrix[4] <= 0 ||
       std::abs(c.camera_matrix[8] - 1.0) > 1e-9)
     throw std::runtime_error("无效的仿真 IO 配置");
@@ -44,6 +50,8 @@ CameraCalibration load_calibration(const Config& config) {
       config.camera_to_gimbal.data());
   calibration.camera_to_gimbal_translation = Eigen::Map<const Eigen::Vector3d>(
       config.camera_to_gimbal_translation.data());
+  calibration.gimbal_to_muzzle_translation = Eigen::Map<const Eigen::Vector3d>(
+      config.gimbal_to_muzzle_translation.data());
   calibration.width = 1440;
   calibration.height = 1080;
   return calibration;
