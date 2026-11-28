@@ -14,6 +14,7 @@ use crate::ros2::topic::{CameraInfoTopic, ImageCompressedTopic, ImageRawTopic, T
 use crate::systems::GameplaySystems;
 use bevy::ecs::world::DeferredWorld;
 use bevy::prelude::*;
+use bevy::render::extract_resource::ExtractResource;
 use bevy::render::{RenderApp, RenderSystems};
 use r2r::Clock;
 use r2r::sensor_msgs::msg::{CameraInfo, RegionOfInterest};
@@ -44,6 +45,29 @@ impl SnapshotSync for RosSnapshotSync {
 struct RosSnapshot {
     stamp: RefCell<r2r::builtin_interfaces::msg::Time>,
     ctx: Arc<RosCaptureContext>,
+}
+
+/// 主世界在 PostUpdate 写入的“本帧时间”。图像和云台反馈都用它，
+/// 这样即使渲染线程落后一帧，图像带的也是其内容对应帧的时间，
+/// 视觉端不需要猜“图像到底是哪一帧渲染的”。
+#[derive(Resource, Clone)]
+pub struct FrameCaptureStamp(pub r2r::builtin_interfaces::msg::Time);
+
+impl Default for FrameCaptureStamp {
+    fn default() -> Self {
+        Self(r2r::builtin_interfaces::msg::Time {
+            sec: 0,
+            nanosec: 0,
+        })
+    }
+}
+
+impl ExtractResource for FrameCaptureStamp {
+    type Source = FrameCaptureStamp;
+
+    fn extract_resource(source: &Self::Source) -> Self {
+        source.clone()
+    }
 }
 
 impl SnapshotAsync for RosSnapshot {
@@ -102,11 +126,17 @@ struct RosSnapshotCreator {}
 
 impl GpuCaptureHandler for RosSnapshotCreator {
     fn captured(&self, world: &World) -> Option<Box<dyn SnapshotSync>> {
-        let clock = world.resource::<RosCaptureContext>();
+        // 优先使用主世界 PostUpdate 写入的本帧时间；只有在资源还没建立时才
+        // 退回到渲染线程的当前时钟。
+        let stamp = world
+            .get_resource::<FrameCaptureStamp>()
+            .map(|frame| frame.0.clone())
+            .unwrap_or_else(|| {
+                let clock = world.resource::<RosCaptureContext>();
+                Clock::to_builtin_time(&clock.clock.lock().unwrap().get_now().unwrap())
+            });
         Some(Box::new(RosSnapshotSync {
-            stamp: RefCell::new(Clock::to_builtin_time(
-                &clock.clock.lock().unwrap().get_now().unwrap(),
-            )),
+            stamp: RefCell::new(stamp),
         }))
     }
 }

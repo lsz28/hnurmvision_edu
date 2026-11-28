@@ -1,6 +1,7 @@
 use crate::arc_mutex;
 use crate::capture::CaptureSource;
 use crate::capture::driver::{CaptureConfig, CapturedFrameKind};
+use crate::ros2::capture::FrameCaptureStamp;
 use crate::components::{
     Controlled, InfantryChassis, InfantryGimbal, InfantryLaunchOffset, SubscribeAutoAim,
 };
@@ -185,7 +186,13 @@ fn capture_rune(
     runes: Query<(Entity, &GlobalTransform, &PowerRune)>,
     targets: Query<(&GlobalTransform, &RuneIndex, &Name)>,
 
-    clock_and_config: (ResMut<RoboMasterClock>, Res<SimulationConfig>),
+    // 三个资源合成一个元组参数：capture_rune 原本已经 16 个参数，
+    // 单独再加一个会超过 Bevy 的系统参数上限。
+    clock_and_config: (
+        ResMut<RoboMasterClock>,
+        Res<SimulationConfig>,
+        ResMut<FrameCaptureStamp>,
+    ),
     tf_publisher: ResMut<TopicPublisher<GlobalTransformTopic>>,
     gimbal_pose_pub: ResMut<TopicPublisher<GimbalPoseTopic>>,
     odom_pose_pub: ResMut<TopicPublisher<OdomPoseTopic>>,
@@ -197,7 +204,7 @@ fn capture_rune(
     armor: Query<(Entity, &GlobalTransform, &ArmorRoot)>,
     marker_pub: ResMut<TopicPublisher<OutpostMarkerTopic>>,
 ) {
-    let (clock, sim_config) = clock_and_config;
+    let (clock, sim_config, mut frame_stamp) = clock_and_config;
     let cam_transform = camera.into_inner();
     let gimbal = gimbal.into_inner();
     let cam_rel = cam_transform.reparented_to(gimbal);
@@ -246,6 +253,9 @@ fn capture_rune(
         rot.2.to_degrees()
     );
     let stamp = Clock::to_builtin_time(&res_unwrap!(clock).get_now().unwrap());
+    // 云台反馈、TF 和图像都使用这一个本帧时间。capture_rune 已移到
+    // PostUpdate（Transform 传播之后），因此反馈姿态就是本帧渲染用的姿态。
+    frame_stamp.0 = stamp.clone();
 
     // YXZ: rot.0=Y=yaw, rot.1=X=pitch, rot.2=Z=roll
     let yaw_deg = rot.0.to_degrees();
@@ -578,13 +588,18 @@ impl Plugin for ROS2Plugin {
                 },
             })
             .add_systems(Last, cleanup_ros2_system)
+            .init_resource::<FrameCaptureStamp>()
+            .add_plugins(bevy::render::extract_resource::ExtractResourcePlugin::<FrameCaptureStamp>::default())
             .add_systems(
                 Update,
                 process_subscription
                     .after(GameplaySystems::Input)
                     .run_if(|enabled: Res<SubscribeAutoAim>| enabled.load(Ordering::Acquire)),
             )
-            .add_systems(Update, capture_rune)
+            .add_systems(
+                PostUpdate,
+                capture_rune.after(TransformSystems::Propagate),
+            )
             .add_systems(Update, publish_tech_core_state)
             .add_systems(Update, publish_power_rune_state)
             .insert_resource(SpinThreadHandle(Some(thread::spawn(move || {
