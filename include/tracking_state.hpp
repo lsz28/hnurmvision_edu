@@ -1,8 +1,100 @@
 #pragma once
+#include "types.hpp"
+
+#include <array>
+#include <deque>
+
+#include <opencv2/core.hpp>
 
 namespace training {
-// 仅第四讲使用；由学员设计跨帧状态，其余讲不接收它。
+// ========================== 命名说明 ==========================
+// 下文中每个字段后面的 // 注释就是该字段的中文含义。
+// TrackingPhase       跟踪状态机。
+//   kLost             没有可跟踪目标。
+//   kDetecting        刚选中目标，等待连续确认。
+//   kTracking         跟踪已建立。
+//   kTempLost         跟踪中短暂丢失，等待重新关联。
+// PendingPrediction   一条“预测到未来某时刻”的记录。
+// TrackingDebug       只给 main.cpp 画图用的调试数据。
+// TrackingState       第四讲跨帧保存的全部状态。
+// ==============================================================
+
+// TrackingPhase：第四讲跟踪状态机。
+enum class TrackingPhase {
+  kLost,       // kLost：当前没有可跟踪目标
+  kDetecting,  // kDetecting：刚选中目标，等待连续确认
+  kTracking,   // kTracking：跟踪已建立
+  kTempLost,   // kTempLost：跟踪中短暂丢失，等待重新关联
+};
+
+// PendingPrediction：一条“预测到未来某时刻”的记录，到期后用实测位姿结算误差。
+struct PendingPrediction {
+  TimePoint target_time{};                              // target_time：预测对应的未来时刻
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();   // position：IMU 系预测位置（相对云台原点），m
+  std::array<cv::Point2f, 4> corners{};                 // corners：预测框四角，px
+  cv::Point2f center{};                                 // center：预测框中心，px
+};
+
+// TrackingDebug：只给 main.cpp 绘制使用，不参与控制。
+struct TrackingDebug {
+  TrackingPhase phase = TrackingPhase::kLost;      // phase：当前跟踪状态
+  bool has_target = false;                         // has_target：本帧是否有有效目标
+  std::array<cv::Point2f, 4> observed_corners{};   // observed_corners：当前选中装甲板四角
+  std::array<cv::Point2f, 4> predicted_corners{};  // predicted_corners：250ms 后预测框四角
+  cv::Point2f observed_center{};                   // observed_center：当前选中装甲板中心
+  cv::Point2f predicted_center{};                  // predicted_center：预测框中心
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();  // position：滤波后的 IMU 系位置（相对云台原点），m
+  Eigen::Vector3d velocity = Eigen::Vector3d::Zero();  // velocity：IMU 系速度，m/s
+  bool has_pose = false;                              // has_pose：本帧是否有有效 PnP 位姿
+  cv::Vec3d camera_tvec{};                            // camera_tvec：装甲板中心在相机系的位置，m
+  cv::Vec3d camera_rvec{};                            // camera_rvec：装甲板系到相机系的旋转向量，rad
+  Eigen::Vector3d camera_position = Eigen::Vector3d::Zero();  // camera_position：相机系位置，m
+  Eigen::Vector3d gimbal_position = Eigen::Vector3d::Zero();  // gimbal_position：云台系位置，m
+  Eigen::Vector3d imu_position_raw = Eigen::Vector3d::Zero();  // imu_position_raw：未滤波 IMU 系位置（相对云台原点），m
+  double distance = 0.0;                           // distance：相机到装甲板中心距离，m
+  double reprojection_error = 0.0;                 // reprojection_error：PnP 四角平均重投影误差，px
+  bool has_prediction = false;                      // has_prediction：本帧是否成功生成预测框
+
+  bool has_prediction_error = false;                // has_prediction_error：本帧是否有到期预测的误差
+  double prediction_error_m = 0.0;                 // prediction_error_m：250ms 预测的 3D 误差，m
+  double prediction_error_px = 0.0;                // prediction_error_px：250ms 预测的 2D 误差，px
+};
+
+// PositionSample：一次有效观测的 IMU 系位置，供短窗口速度拟合使用。
+struct PositionSample {
+  TimePoint time{};                                    // time：观测时刻
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();  // position：IMU 系位置，m
+};
+
+// TrackingState：第四讲跨帧保存的全部状态。
 struct TrackingState {
-  // TODO(第四讲)：定义跟踪所需的状态。
+  TrackingPhase phase = TrackingPhase::kLost;  // phase：当前状态机状态
+  int detecting_frames = 0;                    // detecting_frames：detecting 阶段连续命中次数
+  int detecting_misses = 0;                    // detecting_misses：detecting 阶段连续丢失次数（允许短暂丢失）
+  int temp_lost_hits = 0;                      // temp_lost_hits：temp_lost 重关联后的连续命中次数
+  TimePoint last_seen_time{};                  // last_seen_time：最后一次有效观测时刻，用于 temp_lost 超时
+  TimePoint last_update_time{};                // last_update_time：最后一次有效观测时刻，用于计算 dt
+
+  bool has_last_state = false;                 // has_last_state：是否已保存过上一帧有效位姿
+  Eigen::Vector3d last_position = Eigen::Vector3d::Zero();  // last_position：IMU 系上一帧位置（相对云台原点），m
+  Eigen::Vector3d last_velocity = Eigen::Vector3d::Zero();  // last_velocity：IMU 系上一帧速度，m/s
+  cv::Point2f last_center_px{};                // last_center_px：上一帧选中装甲板的图像中心
+  std::array<cv::Point2f, 4> last_corners{};   // last_corners：上一帧选中装甲板四角
+  int last_class_id = -1;                      // last_class_id：上一帧目标编号；第三讲当前恒为 -1
+  bool last_large_armor = false;               // last_large_armor：上一帧目标尺寸类型，用于锁定几何模型
+
+  // 锁板状态：跟踪建立后只认同一块装甲板，旧板丢失超过阈值才允许换板。
+  bool has_locked_plate = false;               // has_locked_plate：是否已经锁定某块板
+  TimePoint last_plate_seen_time{};            // last_plate_seen_time：锁定板最后一次被观测到的时刻
+
+  // pending_predictions：预测队列；每帧可产生一条，到期后与实测 PnP 结果比较。
+  std::deque<PendingPrediction> pending_predictions;
+
+  // position_history：最近几次有效观测的位置，用于短窗口线性拟合速度。
+  // 平移靶的速度按正弦变化，alpha-beta 的速度状态有很大的相位滞后；
+  // 短窗口拟合的滞后约为窗口长度的一半，瞄准提前量更准。
+  std::deque<PositionSample> position_history;
+
+  TrackingDebug debug;                         // debug：供 main.cpp 绘制的调试数据
 };
 }  // namespace training
