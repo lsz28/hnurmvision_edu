@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,12 @@ struct LightBarCandidate {
   float width = 0.0F;                   // 旋转矩形的短边
   float angle_deg = 0.0F;               // 灯条长边方向角，单位为度
   float color_score = 0.0F;             // 灯条区域的颜色响应强度，约为 0 到 1
+
+  // 用轮廓点拟合出的鲁棒中心线几何，只用于生成最终装甲板角点。
+  // 旧的 minAreaRect 几何仍用于筛选和配对，便于单独验证这次改动。
+  std::array<cv::Point2f, 2> fitted_endpoints{};
+  float fitted_width = 0.0F;
+  bool fitted_geometry_valid = false;
 };
 
 // 根据一个主颜色通道生成候选区域 mask。
@@ -63,6 +70,99 @@ cv::Mat make_color_mask(const cv::Mat& primary, const cv::Mat& other_a,
 // 计算两条灯条方向线之间的最小夹角。
 // 灯条方向是“无方向”的：相差 180 度仍表示同一条直线。
 float line_angle_difference(float first_deg, float second_deg);
+
+// 计算排序后样本的线性插值百分位数。
+// q 的范围是 [0, 1]；输入为空或包含非有限值时返回 NaN。
+float percentile(std::vector<float> values, float q) {
+  if (values.empty() || !std::isfinite(q)) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  values.erase(std::remove_if(values.begin(), values.end(),
+                              [](float value) {
+                                return !std::isfinite(value);
+                              }),
+               values.end());
+  if (values.empty()) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  std::sort(values.begin(), values.end());
+  q = std::clamp(q, 0.0F, 1.0F);
+  if (values.size() == 1) return values.front();
+
+  const float position = q * static_cast<float>(values.size() - 1);
+  const std::size_t lower = static_cast<std::size_t>(position);
+  const std::size_t upper = std::min(lower + 1, values.size() - 1);
+  const float fraction = position - static_cast<float>(lower);
+  return values[lower] + fraction * (values[upper] - values[lower]);
+}
+
+// 用轮廓点拟合灯条中心线，并用 5%/95% 投影百分位估计端点。
+// 返回 false 时由调用方回退到原有 minAreaRect 几何。
+bool fit_light_bar_geometry(
+    const std::vector<cv::Point>& contour,
+    std::array<cv::Point2f, 2>& endpoints,
+    float& fitted_width) {
+  if (contour.size() < 2) return false;
+
+  cv::Vec4f line;
+  try {
+    cv::fitLine(contour, line, cv::DIST_L2, 0.0, 0.01, 0.01);
+  } catch (const cv::Exception&) {
+    return false;
+  }
+
+  cv::Point2f direction(line[0], line[1]);
+  const float direction_norm = cv::norm(direction);
+  if (!std::isfinite(direction_norm) || direction_norm <= 1e-6F ||
+      !std::isfinite(line[2]) || !std::isfinite(line[3])) {
+    return false;
+  }
+  direction *= 1.0F / direction_norm;
+
+  // fitLine 的方向符号不固定；统一成大致由图像上方向指向下方向。
+  if (direction.y < -1e-6F ||
+      (std::abs(direction.y) <= 1e-6F && direction.x < 0.0F)) {
+    direction = -direction;
+  }
+  const cv::Point2f normal(-direction.y, direction.x);
+  const cv::Point2f origin(line[2], line[3]);
+
+  std::vector<float> longitudinal;
+  std::vector<float> lateral;
+  longitudinal.reserve(contour.size());
+  lateral.reserve(contour.size());
+  for (const cv::Point& point : contour) {
+    const cv::Point2f delta = cv::Point2f(point) - origin;
+    const float along = delta.dot(direction);
+    const float across = delta.dot(normal);
+    if (std::isfinite(along) && std::isfinite(across)) {
+      longitudinal.push_back(along);
+      lateral.push_back(across);
+    }
+  }
+  if (longitudinal.size() < 2 || lateral.size() < 2) return false;
+
+  constexpr float kLowPercentile = 0.05F;
+  constexpr float kHighPercentile = 0.95F;
+  const float low = percentile(longitudinal, kLowPercentile);
+  const float high = percentile(longitudinal, kHighPercentile);
+  const float lateral_low = percentile(lateral, kLowPercentile);
+  const float lateral_high = percentile(lateral, kHighPercentile);
+  if (!std::isfinite(low) || !std::isfinite(high) ||
+      !std::isfinite(lateral_low) || !std::isfinite(lateral_high) ||
+      high - low <= 1e-3F || lateral_high - lateral_low <= 1e-3F) {
+    return false;
+  }
+
+  endpoints = {origin + direction * low, origin + direction * high};
+  fitted_width = lateral_high - lateral_low;
+  for (const auto& endpoint : endpoints) {
+    if (!std::isfinite(endpoint.x) || !std::isfinite(endpoint.y)) {
+      return false;
+    }
+  }
+  return std::isfinite(fitted_width) && fitted_width > 1e-3F;
+}
 
 // 从单个颜色的二值 mask 中提取候选灯条。
 // 本函数只产生候选，不判断两根灯条是否组成装甲板。
@@ -125,6 +225,10 @@ std::vector<LightBarCandidate> extract_light_bars(
     candidate.color_score = static_cast<float>(mean_color_delta / 255.0);
     // 注意：这里保存的是旋转矩形点，最终 Armor 的角点顺序要在后续阶段重新整理。
     rect.points(candidate.corners.data());
+
+    // 仅用拟合线几何生成后续装甲板端点；筛选和配对仍使用上面的旧几何。
+    candidate.fitted_geometry_valid = fit_light_bar_geometry(
+        contour, candidate.fitted_endpoints, candidate.fitted_width);
     candidates.push_back(candidate);
   }
 
@@ -141,10 +245,14 @@ float line_angle_difference(float first_deg, float second_deg) {
   return difference;
 }
 
-// 根据灯条的长边方向，得到长边两端的中心点。
-// 这里的两个点代表灯条的上端和下端候选位置，尚不是 Armor 的最终角点。
+// 根据拟合中心线得到长边两端的中心点。
+// 拟合失败时回退到原有 minAreaRect 几何，避免单根异常灯条导致整块目标消失。
 std::array<cv::Point2f, 2> endpoint_centers(
     const LightBarCandidate& candidate) {
+  if (candidate.fitted_geometry_valid) {
+    return candidate.fitted_endpoints;
+  }
+
   const float angle_rad =
       candidate.angle_deg * static_cast<float>(CV_PI / 180.0);
   const cv::Point2f axis(std::cos(angle_rad), std::sin(angle_rad));

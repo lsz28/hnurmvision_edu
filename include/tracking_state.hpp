@@ -39,7 +39,10 @@ struct PendingPrediction {
 struct TrackingDebug {
   TrackingPhase phase = TrackingPhase::kLost;      // phase：当前跟踪状态
   bool has_target = false;                         // has_target：本帧是否有有效目标
+  bool has_stale_target = false;                   // has_stale_target：本帧无新观测但保留上一帧框
+  bool prediction_only = false;                    // prediction_only：本帧目标仅来自运动预测
   std::array<cv::Point2f, 4> observed_corners{};   // observed_corners：当前选中装甲板四角
+  std::array<cv::Point2f, 4> stale_corners{};      // stale_corners：上一帧真实观测四角
   std::array<cv::Point2f, 4> predicted_corners{};  // predicted_corners：250ms 后预测框四角
   cv::Point2f observed_center{};                   // observed_center：当前选中装甲板中心
   cv::Point2f predicted_center{};                  // predicted_center：预测框中心
@@ -78,6 +81,19 @@ struct TrackingState {
   bool has_last_state = false;                 // has_last_state：是否已保存过上一帧有效位姿
   Eigen::Vector3d last_position = Eigen::Vector3d::Zero();  // last_position：IMU 系上一帧位置（相对云台原点），m
   Eigen::Vector3d last_velocity = Eigen::Vector3d::Zero();  // last_velocity：IMU 系上一帧速度，m/s
+
+  // 固定直线运动的 y 轴反向检测状态。低速过零时保留已确认方向，
+  // 只有相反方向连续出现足够帧数才更新 last_velocity.y()。
+  double last_track_coordinate = 0.0;          // last_track_coordinate：上一帧有效 PnP 的 IMU y 坐标，m
+  bool has_last_track_coordinate = false;      // has_last_track_coordinate：是否有可用于差分的 y 坐标
+  int track_direction_sign = 0;                // track_direction_sign：已确认方向（-1、0、+1）
+  int reverse_candidate_sign = 0;              // reverse_candidate_sign：候选反向（-1、0、+1）
+  int reverse_candidate_frames = 0;             // reverse_candidate_frames：候选反向连续帧数
+
+  int short_loss_frames = 0;                   // short_loss_frames：短暂丢观测连续帧数
+  TimePoint short_loss_start_time{};            // short_loss_start_time：短暂丢观测开始时刻
+  cv::Vec3d last_rvec{};                        // last_rvec：上一帧有效 PnP 姿态
+  bool has_last_rvec = false;                  // has_last_rvec：是否保存过有效 PnP 姿态
   cv::Point2f last_center_px{};                // last_center_px：上一帧选中装甲板的图像中心
   std::array<cv::Point2f, 4> last_corners{};   // last_corners：上一帧选中装甲板四角
   int last_class_id = -1;                      // last_class_id：上一帧目标编号；第三讲当前恒为 -1

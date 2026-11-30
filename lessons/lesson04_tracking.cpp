@@ -89,6 +89,12 @@ constexpr double kAssociationGateScale = 3.0;    // kAssociationGateScale：二�
 constexpr double kTrackingAssociationGateScale = 1.5;  // kTrackingAssociationGateScale：锁板期间的二维门限
 constexpr double kPlateLockRadiusM = 0.35;       // kPlateLockRadiusM：同一块板的 3D 位置半径，m
 constexpr double kMaxVelocityMps = 6.0;          // kMaxVelocityMps：速度异常门限，m/s
+constexpr double kAlphaBetaPositionGain = 0.70;  // kAlphaBetaPositionGain：α-β 滤波位置增益
+constexpr double kAlphaBetaVelocityGain = 0.08;  // kAlphaBetaVelocityGain：α-β 滤波速度增益
+constexpr double kReverseMinSpeedMps = 0.15;      // kReverseMinSpeedMps：反向判断的最小原始 y 轴速度，m/s
+constexpr int kReverseConfirmFrames = 2;           // kReverseConfirmFrames：连续确认反向所需帧数
+constexpr int kShortLossMaxFrames = 3;             // kShortLossMaxFrames：短暂丢观测最多保持帧数
+constexpr double kShortLossMaxSec = 0.08;           // kShortLossMaxSec：短暂丢观测最多保持时间，s
 constexpr double kPositionConsistencyGateM = 0.6;   // kPositionConsistencyGateM：PnP 位置与预测位置的最大偏差，m
 constexpr double kPositionConsistencyMaxDtSec = 0.6;  // kPositionConsistencyMaxDtSec：位置门控允许的最大 dt，s
 constexpr int kMaxPendingPredictions = 30;       // kMaxPendingPredictions：预测队列最多保留条数
@@ -364,6 +370,96 @@ void drop_due_predictions(TrackingState& state, TimePoint timestamp) {  // times
   }
 }
 
+void reset_reverse_state(TrackingState& state);
+
+// 短暂没有新观测时，沿用最后一次真实状态继续跟随。
+// 这只在 tracking 状态下保持极短时间，返回的 Target 禁止发弹。
+std::optional<Target> short_loss_prediction(
+    TimePoint timestamp, const Eigen::Quaterniond& imu_q,
+    const CameraCalibration& calibration, TrackingState& state,
+    TrackingDiagnostics* diagnostics) {
+  if (state.phase != TrackingPhase::kTracking || !state.has_last_state ||
+      !state.has_last_rvec || !calibration.valid()) {
+    return std::nullopt;
+  }
+
+  // 短暂丢帧期间保留 last_velocity 做跟随，但不保留 y 轴反向候选。
+  reset_reverse_state(state);
+
+  Eigen::Quaterniond imu_q_normalized = imu_q;
+  if (!imu_q_normalized.coeffs().allFinite() ||
+      imu_q_normalized.norm() < 1e-9) {
+    return std::nullopt;
+  }
+  imu_q_normalized.normalize();
+
+  const double elapsed = std::chrono::duration<double>(
+      timestamp - state.last_update_time).count();
+  if (!std::isfinite(elapsed) || elapsed < 0.0) return std::nullopt;
+
+  if (state.short_loss_frames == 0) {
+    state.short_loss_start_time = timestamp;
+  }
+  const double loss_age = std::chrono::duration<double>(
+      timestamp - state.short_loss_start_time).count();
+  if (state.short_loss_frames >= kShortLossMaxFrames ||
+      !std::isfinite(loss_age) || loss_age > kShortLossMaxSec) {
+    return std::nullopt;
+  }
+  ++state.short_loss_frames;
+
+  const Eigen::Vector3d predicted_now =
+      state.last_position + state.last_velocity * elapsed;
+  if (!predicted_now.allFinite() || !state.last_velocity.allFinite()) {
+    return std::nullopt;
+  }
+
+  drop_due_predictions(state, timestamp);
+
+  Target target;
+  target.position = predicted_now;
+  target.velocity = state.last_velocity;
+  target.muzzle_offset =
+      imu_q_normalized * calibration.gimbal_to_muzzle_translation;
+  target.prediction_only = true;
+
+  state.debug.phase = state.phase;
+  state.debug.has_target = false;
+  state.debug.has_stale_target = true;
+  state.debug.prediction_only = true;
+  state.debug.stale_corners = state.last_corners;
+  state.debug.observed_center = corners_center_px(state.last_corners);
+  state.debug.position = predicted_now;
+  state.debug.velocity = state.last_velocity;
+
+  Armor last_armor;
+  last_armor.corners = state.last_corners;
+  last_armor.large_armor = state.last_large_armor;
+  // 灰框表示上一帧真实位置，但重新投影到当前图像坐标；
+  // 投影失败时才回退到上一帧像素框，避免灰框本身制造额外跳动。
+  if (const auto stale_corners = project_predicted_armor(
+          last_armor, state.last_rvec, state.last_position,
+          imu_q_normalized, calibration, nullptr)) {
+    state.debug.stale_corners = *stale_corners;
+    state.debug.observed_center = corners_center_px(*stale_corners);
+  }
+  const Eigen::Vector3d predicted_future =
+      predicted_now + state.last_velocity * kPredictionHorizonSec;
+  const auto predicted_corners = project_predicted_armor(
+      last_armor, state.last_rvec, predicted_future, imu_q_normalized,
+      calibration, diagnostics);
+  if (predicted_corners) {
+    state.debug.predicted_corners = *predicted_corners;
+    state.debug.predicted_center = corners_center_px(*predicted_corners);
+    state.debug.has_prediction = true;
+  }
+  if (diagnostics) {
+    diagnostics->state_transition_reason = "tracking_short_prediction_hold";
+    diagnostics->returned_target = true;
+  }
+  return target;
+}
+
 // 用最近的若干位置样本做线性最小二乘拟合。
 // 返回的是最新样本时刻的位置（截距）和速度（斜率），位置顺带被平滑一次。
 std::optional<std::pair<Eigen::Vector3d, Eigen::Vector3d>> fit_recent_motion(
@@ -515,6 +611,16 @@ std::vector<const Armor*> rank_by_association(  // 返回：通过门限并按�
   return candidates;                            // 返回排序后的候选
 }
 
+// 清理固定直线运动反向检测的临时状态。
+// 不清理 last_position/last_velocity；短暂丢帧跟随仍需要它们。
+void reset_reverse_state(TrackingState& state) {
+  state.last_track_coordinate = 0.0;
+  state.has_last_track_coordinate = false;
+  state.track_direction_sign = 0;
+  state.reverse_candidate_sign = 0;
+  state.reverse_candidate_frames = 0;
+}
+
 // 丢失目标时清空“上一帧目标”相关字段，避免下次误关联。
 void clear_target(TrackingState& state) {       // state：需要清理的跨帧状态
   state.detecting_frames = 0;                   // 清零 detecting 连续命中计数
@@ -523,6 +629,11 @@ void clear_target(TrackingState& state) {       // state：需要清理的跨帧
   state.has_last_state = false;                 // 标记没有上一帧有效位姿
   state.last_position = Eigen::Vector3d::Zero();  // 清空上一帧 IMU 位置
   state.last_velocity = Eigen::Vector3d::Zero();  // 清空上一帧速度
+  reset_reverse_state(state);                     // 清空 y 轴反向检测状态
+  state.short_loss_frames = 0;                  // 清空短暂丢观测计数
+  state.short_loss_start_time = {};             // 清空短暂丢观测起点
+  state.last_rvec = cv::Vec3d{};                // 清空上一帧姿态
+  state.has_last_rvec = false;                  // 清空姿态有效标志
   state.last_center_px = cv::Point2f{};         // 清空上一帧图像中心
   state.last_corners = {};                      // 清空上一帧四角
   state.last_class_id = -1;                     // 清空目标编号
@@ -536,6 +647,8 @@ void clear_target(TrackingState& state) {       // state：需要清理的跨帧
 // 本帧没有有效观测时的状态迁移。
 void handle_no_observation(TrackingState& state, TimePoint timestamp,  // timestamp：本帧时刻
                            TrackingDiagnostics* diagnostics) {        // diagnostics：诊断输出
+  // 丢帧后不跨观测间隔判断 y 轴反向；last_velocity 仍保留给短丢帧跟随。
+  reset_reverse_state(state);
   drop_due_predictions(state, timestamp);       // 先丢掉已经到期的预测，避免陈旧误差
   switch (state.phase) {                        // 根据当前状态决定下一步
     case TrackingPhase::kTracking:              // 跟踪中突然丢失
@@ -683,7 +796,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
     diagnostics->position_history_size_after = state.position_history.size();
     diagnostics->pending_predictions_after = state.pending_predictions.size();
     diagnostics->has_locked_plate_after = state.has_locked_plate;
-    if (!state.debug.has_target &&
+    if (!state.debug.has_target && !state.debug.has_stale_target &&
         diagnostics->prediction_projection_fail_reason[0] == '\0') {
       diagnostics->prediction_projection_fail_reason = "no_target";
     }
@@ -696,6 +809,11 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
     if (diagnostics) {
       diagnostics->frame_reject_stage =
           armors.empty() ? "no_armors" : "calibration_invalid";
+    }
+    if (const auto short_target = short_loss_prediction(
+            timestamp, imu_q, calibration, state, diagnostics)) {
+      finalize_diagnostics();
+      return short_target;
     }
     handle_no_observation(state, timestamp, diagnostics);  // 没有观测：按状态机处理丢失
     state.debug.phase = state.phase;              // 更新调试状态
@@ -784,7 +902,12 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
 
   if (candidates.empty()) {                      // 没有通过筛选的候选
     if (diagnostics) diagnostics->frame_reject_stage = "no_candidates_after_2d";
-    handle_no_observation(state, timestamp, diagnostics);  // 按状态机处理丢失
+    if (const auto short_target = short_loss_prediction(
+            timestamp, imu_q_normalized, calibration, state, diagnostics)) {
+      finalize_diagnostics();
+      return short_target;
+    }
+    handle_no_observation(state, timestamp, diagnostics);  // 没有观测：按状态机处理丢失
     state.debug.phase = state.phase;             // 更新调试状态
     finalize_diagnostics();
     return std::nullopt;                         // 返回“无目标”
@@ -890,6 +1013,11 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
 
   if (selected == nullptr || !pose || !selected_coordinates) {  // 所有候选都被门控拒绝
     if (diagnostics) diagnostics->frame_reject_stage = "all_candidates_rejected";
+    if (const auto short_target = short_loss_prediction(
+            timestamp, imu_q_normalized, calibration, state, diagnostics)) {
+      finalize_diagnostics();
+      return short_target;
+    }
     handle_no_observation(state, timestamp, diagnostics);     // 按状态机处理丢失
     state.debug.phase = state.phase;             // 更新调试状态
     finalize_diagnostics();
@@ -910,8 +1038,26 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
   const Eigen::Vector3d measured_position =       // measured_position：本帧 PnP 直接测到的 IMU 位置
       pose_coordinates.imu;
 
-  // 用最近几帧的位置做线性拟合，得到最新时刻的位置和速度。
-  // 换板帧必须清空历史，否则速度会把两块板的间距当成目标运动。
+  // 只在连续有效观测之间计算原始 IMU y 轴速度。
+  // 丢帧、首帧和换板帧都不跨间隔判断反向，避免把陈旧位移当成换向。
+  std::optional<double> raw_track_velocity_y;
+  if (!state.has_last_state || plate_switched) {
+    reset_reverse_state(state);
+  } else if (state.has_last_track_coordinate) {
+    const double raw_dt = std::chrono::duration<double>(
+        timestamp - state.last_update_time).count();
+    if (std::isfinite(raw_dt) && raw_dt > 1e-3 &&
+        raw_dt <= kPositionConsistencyMaxDtSec) {
+      const double raw_velocity_y =
+          (measured_position.y() - state.last_track_coordinate) / raw_dt;
+      if (std::isfinite(raw_velocity_y)) {
+        raw_track_velocity_y = raw_velocity_y;
+      }
+    }
+  }
+
+  // 保留位置历史供诊断和后续对照；当前目标状态改用 α-β 滤波输出。
+  // 换板帧必须清空历史，避免把两块板的间距当成目标运动。
   if (plate_switched) {
     state.position_history.clear();
   }
@@ -927,17 +1073,89 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
     state.position_history.pop_front();
   }
 
-  target.position = measured_position;            // position：默认直接采用测量值
-  target.velocity = state.last_velocity;          // velocity：默认沿用上一帧速度
-  if (const auto fit = fit_recent_motion(state.position_history); fit) {
-    if (fit->second.norm() <= kMaxVelocityMps) {  // 速度没有超过异常门限
-      target.position = fit->first;               // 采用拟合位置（顺带平滑）
-      target.velocity = fit->second;              // 采用拟合速度
+  target.position = measured_position;            // position：默认直接采用当前测量值
+  target.velocity = Eigen::Vector3d::Zero();       // velocity：异常时间时重新初始化为零
+  bool filter_initialized = false;                // filter_initialized：本帧是否成功更新滤波器
+  if (!state.has_last_state || plate_switched) {   // 首帧或换板：不能沿用旧目标运动状态
+    filter_initialized = true;
+  } else {
+    const double dt = std::chrono::duration<double>(
+        timestamp - state.last_update_time).count();
+    if (std::isfinite(dt) && dt > 1e-3 &&
+        dt <= kPositionConsistencyMaxDtSec) {
+      const Eigen::Vector3d predicted_position =
+          state.last_position + state.last_velocity * dt;
+      const Eigen::Vector3d innovation =
+          measured_position - predicted_position;
+      const Eigen::Vector3d filtered_position =
+          predicted_position + kAlphaBetaPositionGain * innovation;
+      const Eigen::Vector3d filtered_velocity =
+          state.last_velocity +
+          (kAlphaBetaVelocityGain / dt) * innovation;
+      if (filtered_position.allFinite() && filtered_velocity.allFinite() &&
+          filtered_velocity.norm() <= kMaxVelocityMps) {
+        target.position = filtered_position;
+        target.velocity = filtered_velocity;
+        filter_initialized = true;
+      } else {
+        // 滤波结果异常时保留安全位置，并避免把异常速度写入状态。
+        target.position = measured_position;
+        target.velocity = state.last_velocity;
+      }
+    }
+  }
+  if (!filter_initialized && !target.velocity.allFinite()) {
+    target.velocity = Eigen::Vector3d::Zero();
+  }
+
+  // 仅对固定直线的 IMU y 轴做换向确认；主 α-β 速度模型保持不变。
+  if (raw_track_velocity_y) {
+    const double raw_velocity_y = *raw_track_velocity_y;
+    if (std::abs(raw_velocity_y) < kReverseMinSpeedMps) {
+      // 端点附近速度接近零：不改变已确认方向，也不累积候选反向。
+      state.reverse_candidate_sign = 0;
+      state.reverse_candidate_frames = 0;
+    } else {
+      const int raw_sign = raw_velocity_y > 0.0 ? 1 : -1;
+      if (state.track_direction_sign == 0) {
+        // 首次得到足够大的原始速度，只建立方向基准。
+        state.track_direction_sign = raw_sign;
+        state.reverse_candidate_sign = 0;
+        state.reverse_candidate_frames = 0;
+      } else if (raw_sign == state.track_direction_sign) {
+        // 仍沿原方向运动，取消尚未确认的反向候选。
+        state.reverse_candidate_sign = 0;
+        state.reverse_candidate_frames = 0;
+      } else {
+        // 原始位移方向与已确认方向相反，要求连续两帧确认。
+        if (state.reverse_candidate_sign == raw_sign) {
+          ++state.reverse_candidate_frames;
+        } else {
+          state.reverse_candidate_sign = raw_sign;
+          state.reverse_candidate_frames = 1;
+        }
+
+        if (state.reverse_candidate_frames >= kReverseConfirmFrames) {
+          target.velocity.y() = std::clamp(
+              raw_velocity_y, -kMaxVelocityMps, kMaxVelocityMps);
+          state.track_direction_sign = raw_sign;
+          state.reverse_candidate_sign = 0;
+          state.reverse_candidate_frames = 0;
+        }
+      }
     }
   }
 
-  // 有有效观测：先推进状态机，再计算预测框，最后保存本帧状态。
+  // 当前帧是有效观测，保存原始 y 坐标供下一帧差分；短暂丢帧不会更新它。
+  state.last_track_coordinate = measured_position.y();
+  state.has_last_track_coordinate = true;
+
+  // 有效观测：先推进状态机，再计算预测框，最后保存本帧状态。
   update_phase_after_observation(state, diagnostics);  // 按 lost/detecting/tracking/temp_lost 规则迁移
+  state.short_loss_frames = 0;                    // 新观测恢复：清零短暂丢观测计数
+  state.short_loss_start_time = {};               // 清空短暂丢观测起点
+  state.last_rvec = pose->rvec;                   // 保存最近一次有效 PnP 姿态
+  state.has_last_rvec = true;                     // 标记姿态可用于短暂预测
   state.last_seen_time = timestamp;               // last_seen_time：最后一次有效观测时刻
   state.last_update_time = timestamp;             // last_update_time：最后一次有效观测时刻，P4 算 dt 用
   state.has_last_state = true;                    // has_last_state：已经有上一帧有效位姿

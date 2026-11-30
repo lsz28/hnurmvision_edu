@@ -55,6 +55,8 @@ struct Target {
   // muzzle_offset：枪口相对云台原点在 IMU 稳定系中的位置，m。
   // 第五讲用 position - muzzle_offset 得到“枪口 -> 目标”的弹道向量。
   Eigen::Vector3d muzzle_offset = Eigen::Vector3d::Zero();
+  // prediction_only：true 表示本帧没有新的视觉观测，只能用于继续跟随，禁止发弹。
+  bool prediction_only = false;
 };
 
 // 第五讲输出：yaw 是教学 IMU 世界系的绝对偏航角；pitch 使用仿真器

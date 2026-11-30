@@ -105,7 +105,7 @@ simulation/simulator/bin/daedalus
 
 - `display`：是否显示培训图像窗口；
 - `allow_fire`：是否允许最终发射，默认 `false`；
-- 相机内参、畸变参数和相机到云台的坐标变换。
+- 相机内参、畸变参数、相机/枪口外参，以及仿真器 yaw 的固定偏移。
 
 仿真场景和靶车由 `simulation/simulator/config.toml` 配置。`[training] enabled=true` 时生成
 教学观察车和训练靶，设为 `false` 时回到手动场景。
