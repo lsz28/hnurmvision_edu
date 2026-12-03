@@ -271,7 +271,8 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet
 
   Command command;
   command.control = true;
-  command.shoot = true;
+  // prediction_only 只允许云台继续跟随，不允许用陈旧状态发射。
+  command.shoot = !target.prediction_only;
   command.yaw = yaw;
   command.pitch = pitch;
   command.target_distance = target_distance;

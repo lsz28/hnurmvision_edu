@@ -48,7 +48,7 @@ struct Armor {
 struct Target {
   // position：目标中心相对云台原点，IMU 稳定系（x前、y左、z上），m。
   // 云台原点是车体上的固定点，不随云台转动；用它作为跟踪原点，
-  // 云台转动不会被 alpha-beta 滤波误判成目标运动。
+  // 云台转动不会被平移目标滤波器误判成目标运动。
   Eigen::Vector3d position = Eigen::Vector3d::Zero();
   // velocity：目标在 IMU 稳定系中的速度，m/s。
   Eigen::Vector3d velocity = Eigen::Vector3d::Zero();

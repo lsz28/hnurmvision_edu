@@ -1,5 +1,6 @@
 #pragma once
 #include "types.hpp"
+#include "translation_filter.hpp"
 
 #include <array>
 #include <deque>
@@ -82,6 +83,11 @@ struct TrackingState {
   Eigen::Vector3d last_position = Eigen::Vector3d::Zero();  // last_position：IMU 系上一帧位置（相对云台原点），m
   Eigen::Vector3d last_velocity = Eigen::Vector3d::Zero();  // last_velocity：IMU 系上一帧速度，m/s
 
+  // translation_filter：平移靶专用的六维常速度卡尔曼滤波器。
+  // 目标关联、状态机和调试字段仍由本结构保留，便于后续增加旋转模型。
+  TranslationFilter translation_filter;
+  bool translation_filter_prediction_only = false;  // 本帧是否只使用滤波预测
+
   // 固定直线运动的 y 轴反向检测状态。低速过零时保留已确认方向，
   // 只有相反方向连续出现足够帧数才更新 last_velocity.y()。
   double last_track_coordinate = 0.0;          // last_track_coordinate：上一帧有效 PnP 的 IMU y 坐标，m
@@ -89,7 +95,6 @@ struct TrackingState {
   int track_direction_sign = 0;                // track_direction_sign：已确认方向（-1、0、+1）
   int reverse_candidate_sign = 0;              // reverse_candidate_sign：候选反向（-1、0、+1）
   int reverse_candidate_frames = 0;             // reverse_candidate_frames：候选反向连续帧数
-
   int short_loss_frames = 0;                   // short_loss_frames：短暂丢观测连续帧数
   TimePoint short_loss_start_time{};            // short_loss_start_time：短暂丢观测开始时刻
   cv::Vec3d last_rvec{};                        // last_rvec：上一帧有效 PnP 姿态
@@ -107,8 +112,7 @@ struct TrackingState {
   std::deque<PendingPrediction> pending_predictions;
 
   // position_history：最近几次有效观测的位置，用于短窗口线性拟合速度。
-  // 平移靶的速度按正弦变化，alpha-beta 的速度状态有很大的相位滞后；
-  // 短窗口拟合的滞后约为窗口长度的一半，瞄准提前量更准。
+  // 平移靶的速度历史用于离线对照和运动诊断。
   std::deque<PositionSample> position_history;
 
   TrackingDebug debug;                         // debug：供 main.cpp 绘制的调试数据

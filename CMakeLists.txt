@@ -23,6 +23,7 @@ add_library(training_lessons
   lessons/lesson03_detection.cpp 
   lessons/lesson04_tracking.cpp
   lessons/lesson05_aiming.cpp
+  lessons/translation_filter.cpp
 )
 
 # 统一使用带有 PUBLIC 关键字的 target_link_libraries 链接所有内部库和 ROS2 依赖
@@ -37,3 +38,14 @@ target_link_libraries(training_lessons
 
 add_executable(training src/main.cpp)
 target_link_libraries(training PRIVATE training_lessons)
+
+add_executable(translation_filter_tests
+  tests/translation_filter_tests.cpp
+  lessons/translation_filter.cpp
+)
+target_include_directories(translation_filter_tests PRIVATE include ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(translation_filter_tests PRIVATE Eigen3::Eigen ${OpenCV_LIBS})
+target_compile_options(translation_filter_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+enable_testing()
+add_test(NAME translation_filter_tests COMMAND translation_filter_tests)

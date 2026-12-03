@@ -18,7 +18,7 @@
 //   2. 按候选顺序做 PnP，取第一块几何校验通过的目标；
 //   3. 用状态机确认目标：lost -> detecting -> tracking -> temp_lost -> lost；
 //   4. 把装甲板中心从相机系变换到云台系，再变换到 IMU 稳定系；
-//   5. 用短窗口线性拟合估计速度，再用匀速模型预测 250ms 后的位置；
+//   5. 用匀速模型预测 250ms 后的位置；
 //   6. 返回 Target（位置 + 速度）。
 //
 // 命名约定：
@@ -89,8 +89,8 @@ constexpr double kAssociationGateScale = 3.0;    // kAssociationGateScale：二�
 constexpr double kTrackingAssociationGateScale = 1.5;  // kTrackingAssociationGateScale：锁板期间的二维门限
 constexpr double kPlateLockRadiusM = 0.35;       // kPlateLockRadiusM：同一块板的 3D 位置半径，m
 constexpr double kMaxVelocityMps = 6.0;          // kMaxVelocityMps：速度异常门限，m/s
-constexpr double kAlphaBetaPositionGain = 0.70;  // kAlphaBetaPositionGain：α-β 滤波位置增益
-constexpr double kAlphaBetaVelocityGain = 0.08;  // kAlphaBetaVelocityGain：α-β 滤波速度增益
+constexpr double kTranslationMeasurementSigmaM = 0.025;  // 平移 PnP 位置测量标准差，m
+constexpr double kTranslationInnovationGateSquared = 25.0;  // 三维创新平方门限
 constexpr double kReverseMinSpeedMps = 0.15;      // kReverseMinSpeedMps：反向判断的最小原始 y 轴速度，m/s
 constexpr int kReverseConfirmFrames = 2;           // kReverseConfirmFrames：连续确认反向所需帧数
 constexpr int kShortLossMaxFrames = 3;             // kShortLossMaxFrames：短暂丢观测最多保持帧数
@@ -100,8 +100,7 @@ constexpr double kPositionConsistencyMaxDtSec = 0.6;  // kPositionConsistencyMax
 constexpr int kMaxPendingPredictions = 30;       // kMaxPendingPredictions：预测队列最多保留条数
 
 // 速度估计：最近 kVelocityFitSamples 个位置做线性最小二乘拟合。
-// 平移靶的速度按 4 s 周期变化，alpha-beta 的低增益速度状态相位滞后很大，
-// 提前量会明显偏错；线性拟合的滞后约为窗口长度的一半。
+// 平移靶的速度历史用于离线对照和运动诊断。
 constexpr int kVelocityFitSamples = 4;           // kVelocityFitSamples：拟合使用的样本数
 constexpr double kVelocityFitWindowSec = 0.35;   // kVelocityFitWindowSec：历史样本的最长保留时间，s
 constexpr double kVelocityFitMinSpanSec = 0.05;  // kVelocityFitMinSpanSec：拟合所需的最短时间跨度，s
@@ -430,7 +429,7 @@ std::optional<Target> short_loss_prediction(
   state.debug.stale_corners = state.last_corners;
   state.debug.observed_center = corners_center_px(state.last_corners);
   state.debug.position = predicted_now;
-  state.debug.velocity = state.last_velocity;
+  state.debug.velocity = target.velocity;
 
   Armor last_armor;
   last_armor.corners = state.last_corners;
@@ -444,7 +443,7 @@ std::optional<Target> short_loss_prediction(
     state.debug.observed_center = corners_center_px(*stale_corners);
   }
   const Eigen::Vector3d predicted_future =
-      predicted_now + state.last_velocity * kPredictionHorizonSec;
+      predicted_now + target.velocity * kPredictionHorizonSec;
   const auto predicted_corners = project_predicted_armor(
       last_armor, state.last_rvec, predicted_future, imu_q_normalized,
       calibration, diagnostics);
@@ -628,8 +627,11 @@ void clear_target(TrackingState& state) {       // state：需要清理的跨帧
   state.temp_lost_hits = 0;                     // 清零 temp_lost 重关联计数
   state.has_last_state = false;                 // 标记没有上一帧有效位姿
   state.last_position = Eigen::Vector3d::Zero();  // 清空上一帧 IMU 位置
-  state.last_velocity = Eigen::Vector3d::Zero();  // 清空上一帧速度
+  state.last_velocity = Eigen::Vector3d::Zero();  // 清空速度
+  state.translation_filter.invalidate();         // 清空平移滤波器，避免跨目标继承状态
+  state.translation_filter_prediction_only = false;
   reset_reverse_state(state);                     // 清空 y 轴反向检测状态
+
   state.short_loss_frames = 0;                  // 清空短暂丢观测计数
   state.short_loss_start_time = {};             // 清空短暂丢观测起点
   state.last_rvec = cv::Vec3d{};                // 清空上一帧姿态
@@ -1073,42 +1075,40 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
     state.position_history.pop_front();
   }
 
-  target.position = measured_position;            // position：默认直接采用当前测量值
-  target.velocity = Eigen::Vector3d::Zero();       // velocity：异常时间时重新初始化为零
-  bool filter_initialized = false;                // filter_initialized：本帧是否成功更新滤波器
-  if (!state.has_last_state || plate_switched) {   // 首帧或换板：不能沿用旧目标运动状态
-    filter_initialized = true;
-  } else {
+  // 平移靶状态由六维常速度卡尔曼滤波器估计。首帧、换板或异常
+  // 时间间隔都重新初始化，避免把不同目标或不可信时间差混入速度状态。
+  bool filter_reset = !state.has_last_state || plate_switched ||
+                       !state.translation_filter.initialized();
+  if (!filter_reset) {
     const double dt = std::chrono::duration<double>(
         timestamp - state.last_update_time).count();
-    if (std::isfinite(dt) && dt > 1e-3 &&
-        dt <= kPositionConsistencyMaxDtSec) {
-      const Eigen::Vector3d predicted_position =
-          state.last_position + state.last_velocity * dt;
-      const Eigen::Vector3d innovation =
-          measured_position - predicted_position;
-      const Eigen::Vector3d filtered_position =
-          predicted_position + kAlphaBetaPositionGain * innovation;
-      const Eigen::Vector3d filtered_velocity =
-          state.last_velocity +
-          (kAlphaBetaVelocityGain / dt) * innovation;
-      if (filtered_position.allFinite() && filtered_velocity.allFinite() &&
-          filtered_velocity.norm() <= kMaxVelocityMps) {
-        target.position = filtered_position;
-        target.velocity = filtered_velocity;
-        filter_initialized = true;
-      } else {
-        // 滤波结果异常时保留安全位置，并避免把异常速度写入状态。
-        target.position = measured_position;
-        target.velocity = state.last_velocity;
-      }
+    if (!std::isfinite(dt) || dt <= 1e-3 ||
+        dt > kPositionConsistencyMaxDtSec) {
+      filter_reset = true;
     }
   }
-  if (!filter_initialized && !target.velocity.allFinite()) {
-    target.velocity = Eigen::Vector3d::Zero();
+  if (filter_reset) {
+    state.translation_filter.reset(measured_position, timestamp);
   }
 
-  // 仅对固定直线的 IMU y 轴做换向确认；主 α-β 速度模型保持不变。
+  const bool filter_updated =
+      !filter_reset && state.translation_filter.update(
+          measured_position, timestamp, kTranslationMeasurementSigmaM,
+          kTranslationInnovationGateSquared);
+  const TranslationEstimate filter_estimate =
+      state.translation_filter.estimate();
+  if (!filter_estimate.valid) {
+    // 数值异常时只用当前几何观测重新初始化，速度从零开始，避免发散。
+    state.translation_filter.reset(measured_position, timestamp);
+  }
+  const TranslationEstimate safe_estimate = state.translation_filter.estimate();
+  target.position = safe_estimate.position;
+  target.velocity = safe_estimate.velocity;
+  state.translation_filter_prediction_only =
+      !filter_reset && !filter_updated;
+  target.prediction_only = state.translation_filter_prediction_only;
+
+  // 仅对固定直线的 IMU y 轴做换向确认；卡尔曼速度不再被一帧硬翻号。
   if (raw_track_velocity_y) {
     const double raw_velocity_y = *raw_track_velocity_y;
     if (std::abs(raw_velocity_y) < kReverseMinSpeedMps) {
@@ -1136,8 +1136,19 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
         }
 
         if (state.reverse_candidate_frames >= kReverseConfirmFrames) {
-          target.velocity.y() = std::clamp(
+          const double bounded_velocity = std::clamp(
               raw_velocity_y, -kMaxVelocityMps, kMaxVelocityMps);
+          // 反向确认后只做软修正并放大速度不确定度；不直接翻转卡尔曼状态，
+          // 让端点附近的连续观测自然完成减速和换向。
+          state.translation_filter.soft_correct_velocity(
+              1, bounded_velocity, 0.35);
+          state.translation_filter.inflate_velocity_uncertainty(2.0);
+          const TranslationEstimate corrected =
+              state.translation_filter.estimate();
+          if (corrected.valid) {
+            target.position = corrected.position;
+            target.velocity = corrected.velocity;
+          }
           state.track_direction_sign = raw_sign;
           state.reverse_candidate_sign = 0;
           state.reverse_candidate_frames = 0;
@@ -1160,7 +1171,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
   state.last_update_time = timestamp;             // last_update_time：最后一次有效观测时刻，P4 算 dt 用
   state.has_last_state = true;                    // has_last_state：已经有上一帧有效位姿
   state.last_position = target.position;          // last_position：保存 IMU 系位置
-  state.last_velocity = target.velocity;          // last_velocity：保存速度（当前为 0）
+  state.last_velocity = target.velocity;          // last_velocity：保存速度
   state.last_center_px = armor_center_px(*selected);  // last_center_px：保存图像中心
   state.last_corners = selected->corners;         // last_corners：保存四角
   state.last_class_id = selected->class_id;       // last_class_id：保存编号（当前 -1）
