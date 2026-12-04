@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -88,7 +89,6 @@ constexpr double kPredictionHorizonSec = 0.25;   // kPredictionHorizonSec：向�
 constexpr double kAssociationGateScale = 3.0;    // kAssociationGateScale：二维关联门限，单位=装甲板宽度
 constexpr double kTrackingAssociationGateScale = 1.5;  // kTrackingAssociationGateScale：锁板期间的二维门限
 constexpr double kPlateLockRadiusM = 0.35;       // kPlateLockRadiusM：同一块板的 3D 位置半径，m
-constexpr double kMaxVelocityMps = 6.0;          // kMaxVelocityMps：速度异常门限，m/s
 constexpr double kTranslationMeasurementSigmaM = 0.025;  // 平移 PnP 位置测量标准差，m
 constexpr double kTranslationInnovationGateSquared = 25.0;  // 三维创新平方门限
 constexpr double kReverseMinSpeedMps = 0.15;      // kReverseMinSpeedMps：反向判断的最小原始 y 轴速度，m/s
@@ -98,6 +98,217 @@ constexpr double kShortLossMaxSec = 0.08;           // kShortLossMaxSec：短暂
 constexpr double kPositionConsistencyGateM = 0.6;   // kPositionConsistencyGateM：PnP 位置与预测位置的最大偏差，m
 constexpr double kPositionConsistencyMaxDtSec = 0.6;  // kPositionConsistencyMaxDtSec：位置门控允许的最大 dt，s
 constexpr int kMaxPendingPredictions = 30;       // kMaxPendingPredictions：预测队列最多保留条数
+
+// 端点修正参数。当前训练仿真的平移靶为 y(t)=A*sin(2*pi*t/T)，
+// 这里只在接近端点时约束 y 轴速度；中段仍完全保留常速度滤波结果。
+// 可通过环境变量调整，便于之后更换振幅/周期而不改算法结构。
+struct EndpointModelParameters {
+  bool enabled = true;
+  double center_m = 0.0;
+  // 这是视觉端 IMU y 坐标的有效端点幅值；日志显示约为 0.59~0.60m，
+  // 不直接等同于仿真器 Bevy 配置中的原始 z 振幅。
+  double amplitude_m = 0.60;
+  double period_s = 4.0;
+  double enter_ratio = 0.75;
+  double full_ratio = 0.95;
+  double exit_ratio = 0.65;
+  double correction_gain = 0.65;
+  double reverse_gain = 0.80;
+  double max_acceleration_mps2 = 3.0;
+};
+
+double endpoint_env_double(const char* name, double fallback, double minimum,
+                           double maximum) {
+  const char* text = std::getenv(name);
+  if (text == nullptr || *text == '\0') return fallback;
+  char* end = nullptr;
+  const double value = std::strtod(text, &end);
+  if (end == text || *end != '\0' || !std::isfinite(value) ||
+      value < minimum || value > maximum) {
+    return fallback;
+  }
+  return value;
+}
+
+EndpointModelParameters endpoint_model_parameters() {
+  EndpointModelParameters parameters;
+  const char* enabled = std::getenv("TRAIN_ENDPOINT_MODEL");
+  if (enabled != nullptr && *enabled != '\0') {
+    parameters.enabled = std::atoi(enabled) != 0;
+  }
+  parameters.center_m = endpoint_env_double(
+      "TRAIN_ENDPOINT_CENTER_M", parameters.center_m, -10.0, 10.0);
+  parameters.amplitude_m = endpoint_env_double(
+      "TRAIN_ENDPOINT_AMPLITUDE_M", parameters.amplitude_m, 0.05, 10.0);
+  parameters.period_s = endpoint_env_double(
+      "TRAIN_ENDPOINT_PERIOD_S", parameters.period_s, 0.1, 60.0);
+  parameters.enter_ratio = endpoint_env_double(
+      "TRAIN_ENDPOINT_ENTER_RATIO", parameters.enter_ratio, 0.1, 0.99);
+  parameters.full_ratio = endpoint_env_double(
+      "TRAIN_ENDPOINT_FULL_RATIO", parameters.full_ratio,
+      parameters.enter_ratio, 1.0);
+  parameters.exit_ratio = endpoint_env_double(
+      "TRAIN_ENDPOINT_EXIT_RATIO", parameters.exit_ratio, 0.05,
+      parameters.enter_ratio);
+  parameters.correction_gain = endpoint_env_double(
+      "TRAIN_ENDPOINT_GAIN", parameters.correction_gain, 0.0, 1.0);
+  parameters.reverse_gain = endpoint_env_double(
+      "TRAIN_ENDPOINT_REVERSE_GAIN", parameters.reverse_gain, 0.0, 1.0);
+  parameters.max_acceleration_mps2 = endpoint_env_double(
+      "TRAIN_ENDPOINT_MAX_ACCEL_MPS2", parameters.max_acceleration_mps2,
+      0.1, 20.0);
+  return parameters;
+}
+
+const EndpointModelParameters& endpoint_parameters() {
+  static const EndpointModelParameters parameters = endpoint_model_parameters();
+  return parameters;
+}
+
+double smoothstep(double edge0, double edge1, double value) {
+  if (!(edge1 > edge0) || !std::isfinite(value)) return value >= edge1 ? 1.0 : 0.0;
+  const double t = std::clamp((value - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+// 根据当前位置计算正弦轨迹在该位置对应的速度幅值。
+// 若观测暂时超出设定包络，速度幅值安全地退化到 0，不制造额外外推。
+double endpoint_speed_magnitude(double position_y,
+                                const EndpointModelParameters& parameters) {
+  const double normalized =
+      (position_y - parameters.center_m) / parameters.amplitude_m;
+  const double remaining = std::max(0.0, 1.0 - normalized * normalized);
+  const double omega = 2.0 * kPi / parameters.period_s;
+  return omega * parameters.amplitude_m * std::sqrt(remaining);
+}
+
+// 更新端点相位和独立预测速度。这里不修改 KF 的公开速度，避免平台
+// 当前跟随在端点处被一次测量噪声硬翻；未来位置预测单独使用该速度。
+void update_endpoint_prediction_state(
+    TrackingState& state, const std::optional<double>& raw_track_velocity_y,
+    double dt_seconds, double position_y, double fallback_velocity_y) {
+  const EndpointModelParameters& parameters = endpoint_parameters();
+  const auto clear = [&state]() {
+    state.endpoint_correction_active = false;
+    state.endpoint_side_sign = 0;
+    state.endpoint_phase = EndpointPhase::kInactive;
+    state.endpoint_prediction_velocity_y = 0.0;
+    state.endpoint_prediction_velocity_valid = false;
+  };
+  if (!parameters.enabled || !std::isfinite(position_y) ||
+      !std::isfinite(parameters.amplitude_m) ||
+      !std::isfinite(parameters.period_s) || parameters.amplitude_m <= 0.0 ||
+      parameters.period_s <= 0.0 || state.track_direction_sign == 0) {
+    clear();
+    return;
+  }
+
+  const double normalized_distance =
+      std::abs(position_y - parameters.center_m) / parameters.amplitude_m;
+  if (!std::isfinite(normalized_distance)) {
+    clear();
+    return;
+  }
+  const int measured_side = position_y >= parameters.center_m ? 1 : -1;
+  if (!state.endpoint_correction_active) {
+    if (normalized_distance < parameters.enter_ratio) return;
+    state.endpoint_correction_active = true;
+    state.endpoint_side_sign = measured_side;
+    state.endpoint_phase = state.track_direction_sign == measured_side
+                               ? EndpointPhase::kOutward
+                               : EndpointPhase::kTurning;
+    if (!state.endpoint_prediction_velocity_valid) {
+      state.endpoint_prediction_velocity_y =
+          std::isfinite(fallback_velocity_y)
+              ? fallback_velocity_y
+              : (state.endpoint_phase == EndpointPhase::kOutward
+                     ? static_cast<double>(measured_side) *
+                           endpoint_speed_magnitude(position_y, parameters)
+                     : 0.0);
+      state.endpoint_prediction_velocity_valid = true;
+    }
+  } else if (normalized_distance < parameters.exit_ratio ||
+             measured_side != state.endpoint_side_sign) {
+    clear();
+    return;
+  }
+
+  const int side = state.endpoint_side_sign;
+  const int inward_sign = -side;
+  const bool raw_inward =
+      raw_track_velocity_y && std::abs(*raw_track_velocity_y) >= 1e-3 &&
+      ((*raw_track_velocity_y > 0.0) ? 1 : -1) == inward_sign;
+  const bool reverse_confirmed =
+      state.reverse_candidate_sign == inward_sign &&
+      state.reverse_candidate_frames >= kReverseConfirmFrames;
+
+  if (state.endpoint_phase == EndpointPhase::kOutward &&
+      (normalized_distance >= parameters.full_ratio || raw_inward)) {
+    state.endpoint_phase = EndpointPhase::kTurning;
+  }
+  if (state.endpoint_phase == EndpointPhase::kTurning && reverse_confirmed) {
+    state.endpoint_phase = EndpointPhase::kInward;
+  }
+
+  const double model_speed = endpoint_speed_magnitude(position_y, parameters);
+  if (!std::isfinite(model_speed)) return;
+  double desired_velocity = 0.0;
+  switch (state.endpoint_phase) {
+    case EndpointPhase::kOutward:
+      desired_velocity = static_cast<double>(side) * model_speed;
+      break;
+    case EndpointPhase::kTurning:
+      desired_velocity = 0.0;
+      break;
+    case EndpointPhase::kInward:
+      desired_velocity = static_cast<double>(inward_sign) * model_speed;
+      break;
+    case EndpointPhase::kInactive:
+      return;
+  }
+
+  double current_prediction_velocity = state.endpoint_prediction_velocity_valid
+                                           ? state.endpoint_prediction_velocity_y
+                                           : fallback_velocity_y;
+  if (!std::isfinite(current_prediction_velocity)) current_prediction_velocity = 0.0;
+  if (std::isfinite(dt_seconds) && dt_seconds > 0.0 &&
+      std::isfinite(parameters.max_acceleration_mps2)) {
+    const double max_delta = parameters.max_acceleration_mps2 * dt_seconds;
+    desired_velocity = std::clamp(
+        desired_velocity, current_prediction_velocity - max_delta,
+        current_prediction_velocity + max_delta);
+  }
+  state.endpoint_prediction_velocity_y = desired_velocity;
+  state.endpoint_prediction_velocity_valid = true;
+}
+
+EndpointPrediction endpoint_prediction_for(const TrackingState& state,
+                                           double position_y) {
+  EndpointPrediction result;
+  const EndpointModelParameters& parameters = endpoint_parameters();
+  if (!state.endpoint_correction_active || state.track_direction_sign == 0 ||
+      !std::isfinite(position_y) || !std::isfinite(parameters.amplitude_m) ||
+      !std::isfinite(parameters.period_s) || parameters.amplitude_m <= 0.0 ||
+      parameters.period_s <= 0.0) {
+    return result;
+  }
+  const double normalized_distance =
+      std::abs(position_y - parameters.center_m) / parameters.amplitude_m;
+  if (!std::isfinite(normalized_distance) ||
+      normalized_distance < parameters.exit_ratio) {
+    return result;
+  }
+  result.active = true;
+  result.center_m = parameters.center_m;
+  result.amplitude_m = parameters.amplitude_m;
+  result.angular_frequency_radps = 2.0 * kPi / parameters.period_s;
+  result.blend = smoothstep(parameters.enter_ratio, parameters.full_ratio,
+                             normalized_distance);
+  result.velocity_y = state.endpoint_prediction_velocity_y;
+  result.velocity_y_valid = state.endpoint_prediction_velocity_valid &&
+                            std::isfinite(result.velocity_y);
+  return result;
+}
 
 // 速度估计：最近 kVelocityFitSamples 个位置做线性最小二乘拟合。
 // 平移靶的速度历史用于离线对照和运动诊断。
@@ -370,6 +581,8 @@ void drop_due_predictions(TrackingState& state, TimePoint timestamp) {  // times
 }
 
 void reset_reverse_state(TrackingState& state);
+EndpointPrediction endpoint_prediction_for(const TrackingState& state,
+                                           double position_y);
 
 // 短暂没有新观测时，沿用最后一次真实状态继续跟随。
 // 这只在 tracking 状态下保持极短时间，返回的 Target 禁止发弹。
@@ -382,8 +595,25 @@ std::optional<Target> short_loss_prediction(
     return std::nullopt;
   }
 
-  // 短暂丢帧期间保留 last_velocity 做跟随，但不保留 y 轴反向候选。
+  // 短暂丢帧期间保留 last_velocity 做跟随，但不保留新的反向候选。
+  // 端点预测元数据在清理反向临时状态前保存，保证丢帧框仍与发弹预测一致。
+  const EndpointPrediction endpoint_prediction =
+      endpoint_prediction_for(state, state.last_position.y());
+  const int confirmed_track_direction = state.track_direction_sign;
+  const bool endpoint_active = state.endpoint_correction_active;
+  const int endpoint_side_sign = state.endpoint_side_sign;
+  const EndpointPhase endpoint_phase = state.endpoint_phase;
+  const double endpoint_prediction_velocity_y =
+      state.endpoint_prediction_velocity_y;
+  const bool endpoint_prediction_velocity_valid =
+      state.endpoint_prediction_velocity_valid;
   reset_reverse_state(state);
+  state.track_direction_sign = confirmed_track_direction;
+  state.endpoint_correction_active = endpoint_active;
+  state.endpoint_side_sign = endpoint_side_sign;
+  state.endpoint_phase = endpoint_phase;
+  state.endpoint_prediction_velocity_y = endpoint_prediction_velocity_y;
+  state.endpoint_prediction_velocity_valid = endpoint_prediction_velocity_valid;
 
   Eigen::Quaterniond imu_q_normalized = imu_q;
   if (!imu_q_normalized.coeffs().allFinite() ||
@@ -407,8 +637,12 @@ std::optional<Target> short_loss_prediction(
   }
   ++state.short_loss_frames;
 
+  Target base_target;
+  base_target.position = state.last_position;
+  base_target.velocity = state.last_velocity;
+  base_target.endpoint_prediction = endpoint_prediction;
   const Eigen::Vector3d predicted_now =
-      state.last_position + state.last_velocity * elapsed;
+      predict_target_position(base_target, elapsed);
   if (!predicted_now.allFinite() || !state.last_velocity.allFinite()) {
     return std::nullopt;
   }
@@ -418,6 +652,7 @@ std::optional<Target> short_loss_prediction(
   Target target;
   target.position = predicted_now;
   target.velocity = state.last_velocity;
+  target.endpoint_prediction = endpoint_prediction;
   target.muzzle_offset =
       imu_q_normalized * calibration.gimbal_to_muzzle_translation;
   target.prediction_only = true;
@@ -442,8 +677,8 @@ std::optional<Target> short_loss_prediction(
     state.debug.stale_corners = *stale_corners;
     state.debug.observed_center = corners_center_px(*stale_corners);
   }
-  const Eigen::Vector3d predicted_future =
-      predicted_now + target.velocity * kPredictionHorizonSec;
+  const Eigen::Vector3d predicted_future = predict_target_position(
+      base_target, elapsed + kPredictionHorizonSec);
   const auto predicted_corners = project_predicted_armor(
       last_armor, state.last_rvec, predicted_future, imu_q_normalized,
       calibration, diagnostics);
@@ -618,6 +853,11 @@ void reset_reverse_state(TrackingState& state) {
   state.track_direction_sign = 0;
   state.reverse_candidate_sign = 0;
   state.reverse_candidate_frames = 0;
+  state.endpoint_correction_active = false;
+  state.endpoint_side_sign = 0;
+  state.endpoint_phase = EndpointPhase::kInactive;
+  state.endpoint_prediction_velocity_y = 0.0;
+  state.endpoint_prediction_velocity_valid = false;
 }
 
 // 丢失目标时清空“上一帧目标”相关字段，避免下次误关联。
@@ -1077,14 +1317,16 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
 
   // 平移靶状态由六维常速度卡尔曼滤波器估计。首帧、换板或异常
   // 时间间隔都重新初始化，避免把不同目标或不可信时间差混入速度状态。
+  double measurement_dt = 0.0;
   bool filter_reset = !state.has_last_state || plate_switched ||
                        !state.translation_filter.initialized();
   if (!filter_reset) {
-    const double dt = std::chrono::duration<double>(
+    measurement_dt = std::chrono::duration<double>(
         timestamp - state.last_update_time).count();
-    if (!std::isfinite(dt) || dt <= 1e-3 ||
-        dt > kPositionConsistencyMaxDtSec) {
+    if (!std::isfinite(measurement_dt) || measurement_dt <= 1e-3 ||
+        measurement_dt > kPositionConsistencyMaxDtSec) {
       filter_reset = true;
+      measurement_dt = 0.0;
     }
   }
   if (filter_reset) {
@@ -1136,26 +1378,27 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
         }
 
         if (state.reverse_candidate_frames >= kReverseConfirmFrames) {
-          const double bounded_velocity = std::clamp(
-              raw_velocity_y, -kMaxVelocityMps, kMaxVelocityMps);
-          // 反向确认后只做软修正并放大速度不确定度；不直接翻转卡尔曼状态，
-          // 让端点附近的连续观测自然完成减速和换向。
-          state.translation_filter.soft_correct_velocity(
-              1, bounded_velocity, 0.35);
+          // 反向确认只更新方向并放大不确定度；本帧的速度融合统一交给
+          // 端点模型执行一次，避免先 soft-correct 再 blend 造成跳变。
           state.translation_filter.inflate_velocity_uncertainty(2.0);
-          const TranslationEstimate corrected =
-              state.translation_filter.estimate();
-          if (corrected.valid) {
-            target.position = corrected.position;
-            target.velocity = corrected.velocity;
-          }
           state.track_direction_sign = raw_sign;
+          if (state.endpoint_correction_active) {
+            state.endpoint_phase = EndpointPhase::kInward;
+          }
           state.reverse_candidate_sign = 0;
           state.reverse_candidate_frames = 0;
         }
       }
     }
   }
+
+  // 端点相位只生成未来预测专用速度，不修改公开 KF 速度，避免平台在
+  // 端点处被相位修正直接拉跳。黄色框、短丢帧和 lesson05 共用该元数据。
+  update_endpoint_prediction_state(
+      state, raw_track_velocity_y, measurement_dt,
+      target.position.y(), target.velocity.y());
+  target.endpoint_prediction =
+      endpoint_prediction_for(state, target.position.y());
 
   // 当前帧是有效观测，保存原始 y 坐标供下一帧差分；短暂丢帧不会更新它。
   state.last_track_coordinate = measured_position.y();
@@ -1192,8 +1435,8 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
 
   // P4：只在 tracking 阶段生成 250ms 预测框。
   if (state.phase == TrackingPhase::kTracking) {  // 跟踪已建立才预测
-    const Eigen::Vector3d predicted_position =    // predicted_position：匀速模型预测的未来位置
-        target.position + target.velocity * kPredictionHorizonSec;
+    const Eigen::Vector3d predicted_position =
+        predict_target_position(target, kPredictionHorizonSec);
     const auto predicted_corners =                // predicted_corners：预测框四角
         project_predicted_armor(*selected, pose->rvec, predicted_position,
                                 imu_q_normalized, calibration, diagnostics);

@@ -28,6 +28,14 @@ enum class TrackingPhase {
   kTempLost,   // kTempLost：跟踪中短暂丢失，等待重新关联
 };
 
+// 平移靶端点换向相位。相位变化只服务未来预测，不直接硬翻公开速度。
+enum class EndpointPhase {
+  kInactive,  // 未进入端点区域
+  kOutward,   // 继续向当前端点运动
+  kTurning,   // 接近端点或刚开始回头，速度连续过零
+  kInward,    // 已确认向运动中心返回
+};
+
 // PendingPrediction：一条“预测到未来某时刻”的记录，到期后用实测位姿结算误差。
 struct PendingPrediction {
   TimePoint target_time{};                              // target_time：预测对应的未来时刻
@@ -95,6 +103,11 @@ struct TrackingState {
   int track_direction_sign = 0;                // track_direction_sign：已确认方向（-1、0、+1）
   int reverse_candidate_sign = 0;              // reverse_candidate_sign：候选反向（-1、0、+1）
   int reverse_candidate_frames = 0;             // reverse_candidate_frames：候选反向连续帧数
+  bool endpoint_correction_active = false;      // endpoint_correction_active：端点预测是否激活
+  int endpoint_side_sign = 0;                   // endpoint_side_sign：当前端点侧（-1、0、+1）
+  EndpointPhase endpoint_phase = EndpointPhase::kInactive;  // endpoint_phase：端点换向相位
+  double endpoint_prediction_velocity_y = 0.0;  // endpoint_prediction_velocity_y：独立预测速度
+  bool endpoint_prediction_velocity_valid = false;  // endpoint_prediction_velocity_valid：预测速度是否有效
   int short_loss_frames = 0;                   // short_loss_frames：短暂丢观测连续帧数
   TimePoint short_loss_start_time{};            // short_loss_start_time：短暂丢观测开始时刻
   cv::Vec3d last_rvec{};                        // last_rvec：上一帧有效 PnP 姿态

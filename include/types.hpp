@@ -1,8 +1,11 @@
 #pragma once
 #include <Eigen/Geometry>
 #include <opencv2/core.hpp>
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <limits>
 
 namespace training {
 using Clock = std::chrono::steady_clock;
@@ -44,6 +47,18 @@ struct Armor {
   double confidence = 0;
 };
 
+// 当前平移靶端点的预测元数据。无效时瞄准层退化为常速度外推。
+struct EndpointPrediction {
+  bool active = false;
+  double center_m = 0.0;
+  double amplitude_m = 0.0;
+  double angular_frequency_radps = 0.0;
+  double blend = 0.0;
+  // velocity_y：端点未来预测专用速度；无效时回退到 Target.velocity.y().
+  double velocity_y = 0.0;
+  bool velocity_y_valid = false;
+};
+
 // 第四讲输出：当前观测时刻的单目标状态。无目标用 std::nullopt 表示。
 struct Target {
   // position：目标中心相对云台原点，IMU 稳定系（x前、y左、z上），m。
@@ -55,9 +70,47 @@ struct Target {
   // muzzle_offset：枪口相对云台原点在 IMU 稳定系中的位置，m。
   // 第五讲用 position - muzzle_offset 得到“枪口 -> 目标”的弹道向量。
   Eigen::Vector3d muzzle_offset = Eigen::Vector3d::Zero();
+  // endpoint_prediction：只供第五讲计算端点命中时刻位置；无效时退化为常速度。
+  EndpointPrediction endpoint_prediction;
   // prediction_only：true 表示本帧没有新的视觉观测，只能用于继续跟随，禁止发弹。
   bool prediction_only = false;
 };
+
+// 计算目标在未来 dt 秒的中心位置。端点模型只混合 y 轴；x/z 始终保持
+// 原有常速度外推，因此关闭或参数非法时与旧行为完全一致。
+inline Eigen::Vector3d predict_target_position(const Target& target,
+                                                double dt_seconds) {
+  if (!std::isfinite(dt_seconds) || dt_seconds < 0.0 ||
+      !target.position.allFinite() || !target.velocity.allFinite()) {
+    return Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+  }
+
+  Eigen::Vector3d predicted =
+      target.position + target.velocity * dt_seconds;
+  const EndpointPrediction& endpoint = target.endpoint_prediction;
+  if (!endpoint.active || !std::isfinite(endpoint.center_m) ||
+      !std::isfinite(endpoint.amplitude_m) ||
+      !std::isfinite(endpoint.angular_frequency_radps) ||
+      !std::isfinite(endpoint.blend) || endpoint.amplitude_m <= 0.0 ||
+      endpoint.angular_frequency_radps <= 0.0 || endpoint.blend <= 0.0) {
+    return predicted;
+  }
+
+  const double blend = std::clamp(endpoint.blend, 0.0, 1.0);
+  const double omega = endpoint.angular_frequency_radps;
+  const double prediction_velocity_y =
+      endpoint.velocity_y_valid && std::isfinite(endpoint.velocity_y)
+          ? endpoint.velocity_y
+          : target.velocity.y();
+  const double harmonic_y =
+      endpoint.center_m +
+      std::cos(omega * dt_seconds) *
+          (target.position.y() - endpoint.center_m) +
+      std::sin(omega * dt_seconds) / omega * prediction_velocity_y;
+  if (!std::isfinite(harmonic_y)) return predicted;
+  predicted.y() = (1.0 - blend) * predicted.y() + blend * harmonic_y;
+  return predicted;
+}
 
 // 第五讲输出：yaw 是教学 IMU 世界系的绝对偏航角；pitch 使用仿真器
 // 的俯仰零位（25° 表示枪口水平）。IO 层负责单位转换和命令 yaw 的固定偏移。

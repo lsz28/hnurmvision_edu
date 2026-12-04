@@ -182,8 +182,8 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet
   bool converged = false;
 
   for (int iteration = 0; iteration < kMaxIterations; ++iteration) {
-    // 目标在子弹命中时刻的位置：
-    //   p_hit = p_obs + v * (dt1 + delay + tf)
+    // 目标在子弹命中时刻的位置。x/z 保持常速度外推；若第四讲确认
+    // 当前位于平移靶端点区，则只对 y 轴使用连续谐振模型。
     const double lead_time =
         observation_delay + kLaunchDelay + flight_time + extra_lead_seconds();
     if (!std::isfinite(lead_time) || lead_time < 0.0) {
@@ -191,7 +191,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet
     }
 
     const Eigen::Vector3d predicted_position =
-        target.position + target.velocity * lead_time;
+        predict_target_position(target, lead_time);
     predicted_from_muzzle = predicted_position - target.muzzle_offset;
     if (!predicted_from_muzzle.allFinite()) {
       return Command{};
