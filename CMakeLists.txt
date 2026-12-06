@@ -24,6 +24,7 @@ add_library(training_lessons
   lessons/lesson04_tracking.cpp
   lessons/lesson05_aiming.cpp
   lessons/translation_filter.cpp
+  lessons/rotation_model.cpp
 )
 
 # 统一使用带有 PUBLIC 关键字的 target_link_libraries 链接所有内部库和 ROS2 依赖
@@ -49,3 +50,12 @@ target_compile_options(translation_filter_tests PRIVATE -Wall -Wextra -Wpedantic
 
 enable_testing()
 add_test(NAME translation_filter_tests COMMAND translation_filter_tests)
+
+add_executable(rotation_model_tests
+  tests/rotation_model_tests.cpp
+  lessons/rotation_model.cpp
+)
+target_include_directories(rotation_model_tests PRIVATE include ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(rotation_model_tests PRIVATE Eigen3::Eigen ${OpenCV_LIBS})
+target_compile_options(rotation_model_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME rotation_model_tests COMMAND rotation_model_tests)

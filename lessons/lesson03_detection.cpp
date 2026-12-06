@@ -521,10 +521,8 @@ std::vector<Armor> detect_with_opencv(const cv::Mat& image) {
   cv::morphologyEx(blue_mask_cyan, blue_mask_cyan, cv::MORPH_OPEN, kernel);
   const cv::Mat blue_mask = blue_mask_cyan;
 
-  // 红色：保持严格阈值以抑制地板和旋转装置误检
-  const cv::Mat red_mask =
-      make_color_mask(channels[2], channels[0], channels[1], 110, 50);
-
+  // 当前灯条主要是蓝绿色；不再运行红色候选路径，避免橙色（R 高且 G 也高）
+  // 被通用红色容限误选。
   const cv::Mat blue_delta = [&] {
     cv::Mat other_max;
     cv::Mat delta;
@@ -532,16 +530,8 @@ std::vector<Armor> detect_with_opencv(const cv::Mat& image) {
     cv::subtract(channels[0], other_max, delta);
     return delta;
   }();
-  const cv::Mat red_delta = [&] {
-    cv::Mat other_max;
-    cv::Mat delta;
-    cv::max(channels[0], channels[1], other_max);
-    cv::subtract(channels[2], other_max, delta);
-    return delta;
-  }();
 
   const auto blue_candidates = extract_light_bars(blue_mask, blue_delta);
-  const auto red_candidates = extract_light_bars(red_mask, red_delta);
 
   std::vector<Armor> armors;
   auto append_armors = [&armors, &image](
@@ -581,7 +571,6 @@ std::vector<Armor> detect_with_opencv(const cv::Mat& image) {
   };
 
   append_armors(blue_candidates);
-  append_armors(red_candidates);
   return armors;
 }
 }  // namespace

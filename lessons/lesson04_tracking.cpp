@@ -504,7 +504,7 @@ struct PoseCoordinates {
 };
 
 PoseCoordinates transform_pose_coordinates(const cv::Vec3d& tvec,  // tvec：装甲板中心在相机系中的位置
-                                           const Eigen::Quaterniond& imu_q,  // imu_q：云台系 -> IMU/世界系
+                                           const Eigen::Quaterniond& imu_q,  // imu_q：云台姿态
                                            const CameraCalibration& calibration) {  // calibration：相机到云台外参
   PoseCoordinates coordinates;                       // coordinates：保存三套坐标
   coordinates.camera = Eigen::Vector3d(tvec[0], tvec[1], tvec[2]);  // tvec 转为相机系向量
@@ -512,6 +512,184 @@ PoseCoordinates transform_pose_coordinates(const cv::Vec3d& tvec,  // tvec：装
                        calibration.camera_to_gimbal_translation;             // 加上相机到云台平移
   coordinates.imu = imu_q * coordinates.gimbal;       // 云台系 -> IMU 稳定系
   return coordinates;                                 // 返回完整坐标变换链
+}
+
+struct RotationObservation {
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();
+  double confidence = 0.0;
+};
+
+// 旋转旁路只看原始候选，不受平移靶锁板的二维/三维关联门控影响。
+// 这里不识别装甲板身份，只取本帧最可信的有效 PnP 位置。
+std::optional<RotationObservation> find_rotation_observation(
+    const std::vector<Armor>& armors, const Eigen::Quaterniond& imu_q,
+    const CameraCalibration& calibration) {
+  if (armors.empty() || !calibration.valid() ||
+      !imu_q.coeffs().allFinite() || imu_q.norm() < 1e-9) {
+    return std::nullopt;
+  }
+  Eigen::Quaterniond normalized_q = imu_q;
+  normalized_q.normalize();
+
+  std::optional<RotationObservation> best;
+  for (const Armor& armor : armors) {
+    const auto pose = solve_armor_pose(armor, calibration, nullptr);
+    if (!pose) continue;
+    const PoseCoordinates coordinates =
+        transform_pose_coordinates(pose->tvec, normalized_q, calibration);
+    if (!coordinates.imu.allFinite()) continue;
+    if (!best || armor.confidence > best->confidence) {
+      best = RotationObservation{coordinates.imu, armor.confidence};
+    }
+  }
+  return best;
+}
+
+constexpr double kRotationMinInvisibleSec = 0.08;
+constexpr double kRotationIntervalMinSec = 0.60;
+constexpr double kRotationIntervalMaxSec = 0.95;
+constexpr double kRotationIntervalSpreadSec = 0.15;
+constexpr double kRotationPositionSpreadM = 0.30;
+constexpr double kRotationDistanceSpreadM = 0.25;
+constexpr double kRotationEvidenceTimeoutSec = 1.50;
+constexpr double kRotationFireLeadSec = 0.1015;
+constexpr double kRotationFireLateSec = 0.12;
+
+void reset_rotation_reappearance(RotationReappearanceState& state) {
+  state = RotationReappearanceState{};
+}
+
+bool rotation_positions_stable(const RotationReappearanceState& state) {
+  if (state.event_positions.empty()) return false;
+  for (std::size_t i = 0; i < state.event_positions.size(); ++i) {
+    if (!state.event_positions[i].allFinite()) return false;
+    for (std::size_t j = i + 1; j < state.event_positions.size(); ++j) {
+      if ((state.event_positions[i] - state.event_positions[j]).norm() >
+          kRotationPositionSpreadM) {
+        return false;
+      }
+      if (std::abs(state.event_positions[i].norm() -
+                   state.event_positions[j].norm()) >
+          kRotationDistanceSpreadM) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void add_rotation_event(TrackingState& tracking, TimePoint timestamp,
+                        const RotationObservation& observation) {
+  RotationReappearanceState& state = tracking.rotation_reappearance;
+  if (!state.event_times.empty()) {
+    const double interval = std::chrono::duration<double>(
+        timestamp - state.event_times.back()).count();
+    if (!std::isfinite(interval) || interval < kRotationIntervalMinSec ||
+        interval > kRotationIntervalMaxSec) {
+      reset_rotation_reappearance(state);
+    }
+  }
+
+  state.event_times.push_back(timestamp);
+  state.event_positions.push_back(observation.position);
+  while (state.event_times.size() > 3) state.event_times.pop_front();
+  while (state.event_positions.size() > 3) state.event_positions.pop_front();
+  state.last_position = observation.position;
+  state.has_aim_position = true;
+
+  if (state.event_times.size() >= 3) {
+    const double first_interval = std::chrono::duration<double>(
+        state.event_times[1] - state.event_times[0]).count();
+    const double second_interval = std::chrono::duration<double>(
+        state.event_times[2] - state.event_times[1]).count();
+    if (std::isfinite(first_interval) && std::isfinite(second_interval) &&
+        first_interval >= kRotationIntervalMinSec &&
+        first_interval <= kRotationIntervalMaxSec &&
+        second_interval >= kRotationIntervalMinSec &&
+        second_interval <= kRotationIntervalMaxSec &&
+        std::abs(first_interval - second_interval) <=
+            kRotationIntervalSpreadSec && rotation_positions_stable(state)) {
+      state.confirmed = true;
+      state.interval_s = 0.5 * (first_interval + second_interval);
+    } else {
+      const TimePoint current_time = state.event_times.back();
+      const Eigen::Vector3d current_position = state.event_positions.back();
+      reset_rotation_reappearance(state);
+      state.event_times.push_back(current_time);
+      state.event_positions.push_back(current_position);
+      state.last_position = current_position;
+      state.has_aim_position = true;
+    }
+  }
+
+  if (state.confirmed && state.interval_s > 0.0) {
+    state.next_event_time = timestamp +
+        std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(state.interval_s));
+    state.fire_consumed = false;
+  }
+}
+
+void update_rotation_fire_pending(RotationReappearanceState& state,
+                                  TimePoint timestamp) {
+  state.fire_pending = false;
+  if (!state.confirmed || !state.has_fire_target || state.fire_consumed ||
+      state.interval_s <= 0.0) {
+    return;
+  }
+  const double until_next = std::chrono::duration<double>(
+      state.next_event_time - timestamp).count();
+  if (!std::isfinite(until_next)) return;
+  if (until_next <= kRotationFireLeadSec &&
+      until_next >= -kRotationFireLateSec) {
+    state.fire_pending = true;
+  }
+}
+
+void update_rotation_reappearance(
+    TrackingState& tracking, TimePoint timestamp,
+    const std::optional<RotationObservation>& observation) {
+  RotationReappearanceState& state = tracking.rotation_reappearance;
+  if (!observation) {
+    if (state.visible && !state.has_missing_since) {
+      state.has_missing_since = true;
+      state.missing_since = timestamp;
+    }
+    if (state.has_missing_since) {
+      const double missing_age = std::chrono::duration<double>(
+          timestamp - state.missing_since).count();
+      if (std::isfinite(missing_age) &&
+          missing_age >= kRotationMinInvisibleSec) {
+        state.visible = false;
+      }
+    }
+    if (state.confirmed && !state.event_times.empty()) {
+      const double age = std::chrono::duration<double>(
+          timestamp - state.event_times.back()).count();
+      if (!std::isfinite(age) || age > kRotationEvidenceTimeoutSec) {
+        reset_rotation_reappearance(state);
+      }
+    }
+    update_rotation_fire_pending(state, timestamp);
+    return;
+  }
+
+  if (state.confirmed && !state.event_times.empty()) {
+    const double age = std::chrono::duration<double>(
+        timestamp - state.event_times.back()).count();
+    if (!std::isfinite(age) || age > kRotationEvidenceTimeoutSec) {
+      reset_rotation_reappearance(state);
+    }
+  }
+
+  const bool new_event = !state.visible;
+  state.visible = true;
+  state.has_missing_since = false;
+  state.missing_since = {};
+  state.last_position = observation->position;
+  state.has_aim_position = true;
+  if (new_event) add_rotation_event(tracking, timestamp, *observation);
+  update_rotation_fire_pending(state, timestamp);
 }
 
 // 把四个三维点按给定姿态投影到图像平面。
@@ -870,6 +1048,7 @@ void clear_target(TrackingState& state) {       // state：需要清理的跨帧
   state.last_velocity = Eigen::Vector3d::Zero();  // 清空速度
   state.translation_filter.invalidate();         // 清空平移滤波器，避免跨目标继承状态
   state.translation_filter_prediction_only = false;
+  state.rotation_model.invalidate();              // 清空旋转模型，避免跨目标继承状态
   reset_reverse_state(state);                     // 清空 y 轴反向检测状态
 
   state.short_loss_frames = 0;                  // 清空短暂丢观测计数
@@ -1043,6 +1222,10 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
       diagnostics->prediction_projection_fail_reason = "no_target";
     }
   };
+
+  const auto rotation_observation = find_rotation_observation(
+      armors, imu_q, calibration);
+  update_rotation_reappearance(state, timestamp, rotation_observation);
 
   state.debug = TrackingDebug{};                  // debug：清空上一帧的调试数据
   state.debug.phase = state.phase;                // phase：把当前状态写进调试数据
@@ -1315,6 +1498,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
     state.position_history.pop_front();
   }
 
+  // 不调用旧的 RotationModel；旋转靶只使用上方独立的重现时间旁路。
   // 平移靶状态由六维常速度卡尔曼滤波器估计。首帧、换板或异常
   // 时间间隔都重新初始化，避免把不同目标或不可信时间差混入速度状态。
   double measurement_dt = 0.0;
@@ -1399,6 +1583,15 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,  // ar
       target.position.y(), target.velocity.y());
   target.endpoint_prediction =
       endpoint_prediction_for(state, target.position.y());
+
+  // 旋转应急旁路只缓存最近一次真实几何目标；它不改变平移链路的
+  // position/velocity，只在后续预计重现窗口内供主循环提前发射使用。
+  state.rotation_reappearance.fire_target = target;
+  state.rotation_reappearance.fire_target.velocity = Eigen::Vector3d::Zero();
+  state.rotation_reappearance.fire_target.endpoint_prediction = EndpointPrediction{};
+  state.rotation_reappearance.fire_target.prediction_only = false;
+  state.rotation_reappearance.has_fire_target = true;
+  update_rotation_fire_pending(state.rotation_reappearance, timestamp);
 
   // 当前帧是有效观测，保存原始 y 坐标供下一帧差分；短暂丢帧不会更新它。
   state.last_track_coordinate = measured_position.y();

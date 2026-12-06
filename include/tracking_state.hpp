@@ -1,4 +1,5 @@
 #pragma once
+#include "rotation_model.hpp"
 #include "types.hpp"
 #include "translation_filter.hpp"
 
@@ -78,6 +79,26 @@ struct PositionSample {
   Eigen::Vector3d position = Eigen::Vector3d::Zero();  // position：IMU 系位置，m
 };
 
+// RotationReappearanceState：基于不同装甲板“重新出现”时间的应急证据。
+// 它不参与平移滤波、目标关联或普通目标状态机，只在主循环中提供
+// 旋转靶的提前发射时间提示。
+struct RotationReappearanceState {
+  bool visible = false;                 // 当前帧是否看到可做 PnP 的装甲板
+  bool confirmed = false;               // 是否已用短窗口证据确认旋转靶
+  bool has_aim_position = false;        // 是否有可供提前发射使用的最近三维位置
+  bool has_fire_target = false;         // 是否保存过可用于提前瞄准的目标
+  bool fire_pending = false;            // 是否有一发提前发射等待主循环消费
+  bool fire_consumed = true;            // 当前预测窗口是否已经使用过
+  bool has_missing_since = false;       // 是否正在经历一次不可见间隔
+  TimePoint missing_since{};             // 本次不可见间隔开始时刻
+  std::deque<TimePoint> event_times;    // 各次可见事件开始时刻
+  std::deque<Eigen::Vector3d> event_positions;  // 各次事件的 PnP 三维位置
+  double interval_s = 0.0;              // 相邻可见装甲板的估计间隔
+  TimePoint next_event_time{};          // 下一块装甲板预计出现时刻
+  Eigen::Vector3d last_position = Eigen::Vector3d::Zero();  // 最近有效 PnP 位置
+  Target fire_target{};                 // 最近一次有效目标的静态位置副本
+};
+
 // TrackingState：第四讲跨帧保存的全部状态。
 struct TrackingState {
   TrackingPhase phase = TrackingPhase::kLost;  // phase：当前状态机状态
@@ -95,6 +116,12 @@ struct TrackingState {
   // 目标关联、状态机和调试字段仍由本结构保留，便于后续增加旋转模型。
   TranslationFilter translation_filter;
   bool translation_filter_prediction_only = false;  // 本帧是否只使用滤波预测
+
+  // rotation_model：旧的整车级圆周状态，保留原字段但本方案不使用。
+  RotationModel rotation_model;
+
+  // rotation_reappearance：独立的短窗口装甲板重现证据，不参与平移跟踪。
+  RotationReappearanceState rotation_reappearance;
 
   // 固定直线运动的 y 轴反向检测状态。低速过零时保留已确认方向，
   // 只有相反方向连续出现足够帧数才更新 last_velocity.y()。
